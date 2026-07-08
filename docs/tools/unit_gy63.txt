@@ -1,0 +1,48 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "MS5611.h" // Certifique-se de instalar essa biblioteca!
+
+// Define os pinos I2C
+#define I2C_SDA 32
+#define I2C_SCL 33
+
+// Instancia o sensor no endereço 0x76
+MS5611 ms5611(0x76);
+
+void setup() {
+    Serial.begin(115200);
+    while (!Serial);
+    
+    Serial.println("\n--- TESTE UNITARIO GY-63 (MS5611) ---");
+
+    // Inicia o barramento I2C
+    Wire.begin(I2C_SDA, I2C_SCL);
+
+    // Inicializa o MS5611
+    if (!ms5611.begin()) {
+        Serial.println("ERRO FATAL: MS5611 nao encontrado.");
+        Serial.println("Verifique os fios ou tente alterar o endereco para 0x77 no codigo.");
+        while (1) delay(10); // Trava aqui se der erro
+    }
+    
+    Serial.println("SUCESSO: GY-63 (MS5611) encontrado e inicializado!");
+}
+
+void loop() {
+    // Comanda a leitura dos dados
+    ms5611.read();
+    
+    // Obtém os valores de temperatura e pressão
+    float temp = ms5611.getTemperature(); // Retorna em Celsius
+    float press = ms5611.getPressure();   // Retorna em mbar (hPa)
+    
+    Serial.print("Temperatura: ");
+    Serial.print(temp);
+    Serial.print(" C  |  ");
+    
+    Serial.print("Pressao: ");
+    Serial.print(press);
+    Serial.println(" hPa");
+    
+    delay(1000); // Lê a cada 1 segundo
+}

@@ -1,0 +1,240 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <FS.h>
+
+// Bibliotecas dos Sensores
+#include <Adafruit_BMP3XX.h>
+#include <MPU9250.h>
+#include <HX711.h>
+
+// ==========================================
+// DEFINIÇÃO DE PINOS
+// ==========================================
+
+// I2C (MPU9250 & BMP388)
+#define I2C_SDA 32
+#define I2C_SCL 33
+#define MPU_INT 35
+
+// SPI & Adafruit MicroSD (PID 254)
+#define SPI_SCK 25
+#define SPI_MISO 26
+#define SPI_MOSI 27
+#define SD_CS 14
+
+// HX711 (Load Cell)
+#define HX_DAT 19
+#define HX_CLK 18
+
+// RS485 (Pitot)
+#define RS485_RX 16
+#define RS485_TX 17
+#define RS485_EN 15
+
+// CÂMERAS
+#define CAMM_TRIGGER 21
+
+// ==========================================
+// INSTANCIAÇÃO DAS CLASSES E VARIÁVEIS
+// ==========================================
+Adafruit_BMP3XX bmp;
+MPU9250 mpu;
+HX711 scale;
+
+struct AvionicsData {
+    float altitude;
+    float pressure;
+    float accelX, accelY, accelZ;
+    float gyroX, gyroY, gyroZ;
+    long loadCellRaw;
+    float pitotTemp;  // Temperatura do pitot (float)
+    int pitotPress;   // Pressao do pitot (int)
+};
+
+AvionicsData currentData;
+SemaphoreHandle_t dataMutex;
+
+// Flag de controle do Adafruit 254
+bool isSdCardMounted = false;
+
+// ==========================================
+// DECLARAÇÃO DAS TAREFAS
+// ==========================================
+void TaskReadSensors(void *pvParameters);
+void TaskLogSD(void *pvParameters);
+
+// ==========================================
+// SETUP
+// ==========================================
+void setup() {
+    Serial.begin(115200);
+    Serial.println("Boot OK");
+
+    // Inicializa Mutex do FreeRTOS
+    dataMutex = xSemaphoreCreateMutex();
+
+    // Configuração I2C
+    Wire.begin(I2C_SDA, I2C_SCL);
+
+    // Configuração RS485 (Pitot) via Hardware Serial 2
+    pinMode(RS485_EN, OUTPUT);
+    digitalWrite(RS485_EN, LOW); // Modo de Recepção
+    Serial2.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX);
+
+    // ==========================================================
+    // Configuração do Card Detect (Adafruit PID 254)
+    // Pull-up é OBRIGATÓRIO, pois o módulo aterra o pino ao inserir.
+    // ==========================================================
+
+    // Inicialização do MPU9250
+    if (!mpu.setup(0x68)) {
+        Serial.println("Aviso: MPU9250 não encontrado.");
+    }
+    pinMode(MPU_INT, INPUT);
+
+    // Inicialização do BMP388 (ALT1)
+    if (!bmp.begin_I2C(0x76)) {
+        Serial.println("Aviso: BMP388 não encontrado.");
+    } else {
+        bmp.setTemperatureOversampling(BMP3_OVERSAMPLING_8X);
+        bmp.setPressureOversampling(BMP3_OVERSAMPLING_4X);
+        bmp.setIIRFilterCoeff(BMP3_IIR_FILTER_COEFF_3);
+        bmp.setOutputDataRate(BMP3_ODR_50_HZ);
+    }
+
+    // Inicialização do HX711
+    scale.begin(HX_DAT, HX_CLK);
+
+    // Inicializa o barramento SPI, mas a montagem do SD será feita na Task
+    SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SD_CS);
+
+    // Criação das Tarefas do FreeRTOS
+    xTaskCreatePinnedToCore(TaskReadSensors, "Leitura_Sensores", 4096, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(TaskLogSD, "Gravacao_SD", 4096, NULL, 1, NULL, 0);
+}
+
+void loop() {
+    // Exclui a task do loop principal para liberar memória, já que usamos FreeRTOS
+    vTaskDelete(NULL);
+}
+
+// ==========================================
+// TAREFA 1: LEITURA DOS SENSORES (CORE 1)
+// ==========================================
+void TaskReadSensors(void *pvParameters) {
+    for (;;) {
+        if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
+            
+            // Leitura BMP388
+            if (bmp.performReading()) {
+                currentData.pressure = bmp.pressure / 100.0;
+                currentData.altitude = bmp.readAltitude(1013.25);
+            }
+            
+            // Leitura MPU9250
+            if (mpu.update()) {
+                currentData.accelX = mpu.getAccX();
+                currentData.accelY = mpu.getAccY();
+                currentData.accelZ = mpu.getAccZ();
+            }
+            
+            // Leitura HX711
+            if (scale.is_ready()) {
+                currentData.loadCellRaw = scale.read();
+            }
+            
+            // Leitura RS485 (Pitot)
+            if (Serial2.available()) {
+                String line = Serial2.readStringUntil('\n');
+                line.trim(); 
+                
+                // Formato esperado: "temperatura,pressao" (float, int)
+                int commaIdx = line.indexOf(',');
+                if (commaIdx > 0) {
+                    String tempStr = line.substring(0, commaIdx);
+                    String pressStr = line.substring(commaIdx + 1);
+                    tempStr.trim();
+                    pressStr.trim();
+                    currentData.pitotTemp = tempStr.toFloat();
+                    currentData.pitotPress = pressStr.toInt();
+                }
+            }
+            
+            xSemaphoreGive(dataMutex);
+        }
+        
+        // Lê a 50Hz
+        vTaskDelay(pdMS_TO_TICKS(20)); 
+    }
+}
+
+// ==========================================
+// TAREFA 2: GRAVAÇÃO NO SD CARD (CORE 0)
+// ==========================================
+void TaskLogSD(void *pvParameters) {
+    // Tentativa de montagem do SD
+    if (!SD.begin(SD_CS, SPI)) {
+        Serial.println("ERRO: Falha ao montar SD!");
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    
+    Serial.println("SD montado com sucesso!");
+    Serial.print("Capacidade: ");
+    Serial.print(SD.cardSize() / (1024 * 1024));
+    Serial.println(" MB");
+
+    // Abertura do arquivo de log
+    File dataFile = SD.open("/datalog.csv", FILE_APPEND);
+    if (!dataFile) {
+        Serial.println("ERRO: nao conseguiu criar/abrir datalog.csv");
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    
+    // Cria o cabeçalho caso o arquivo esteja vazio
+    if (dataFile.size() == 0) {
+        dataFile.println("Tempo(ms),Altitude(m),Pressao(hPa),AccelX,AccelY,AccelZ,LoadCell,PitotTemp(C),PitotPress");
+        dataFile.flush();
+        Serial.println("Cabecalho criado");
+    }
+    dataFile.close();
+
+    // Loop de gravação contínua
+    for (;;) {
+        if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
+            File dataFile = SD.open("/datalog.csv", FILE_APPEND);
+            
+            if (dataFile) {
+                String logString = String(millis()) + "," + 
+                                   String(currentData.altitude) + "," + 
+                                   String(currentData.pressure) + "," + 
+                                   String(currentData.accelX) + "," + 
+                                   String(currentData.accelY) + "," + 
+                                   String(currentData.accelZ) + "," + 
+                                   String(currentData.loadCellRaw) + "," + 
+                                   String(currentData.pitotTemp) + "," + 
+                                   String(currentData.pitotPress);
+                
+                dataFile.println(logString);
+                dataFile.flush();
+                
+                Serial.print("LOG SALVO: ");
+                Serial.println(logString);
+                
+                dataFile.close();
+            } else {
+                Serial.println("ERRO: Falha ao abrir datalog.csv");
+            }
+            
+            xSemaphoreGive(dataMutex);
+        }
+        
+        // Frequência de gravação no cartão (20Hz)
+        vTaskDelay(pdMS_TO_TICKS(50)); 
+    }
+}

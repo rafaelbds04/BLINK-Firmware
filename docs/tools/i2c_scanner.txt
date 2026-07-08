@@ -1,0 +1,55 @@
+#include <Arduino.h>
+#include <Wire.h>
+
+// Pinos I2C mapeados para a placa
+#define I2C_SDA 32
+#define I2C_SCL 33
+
+void setup() {
+  Serial.begin(115200);
+  while (!Serial); // Aguarda a inicialização da serial
+
+  Serial.println("\n==================================");
+  Serial.println("Inicializando I2C Scanner...");
+  Serial.println("==================================");
+  
+  // Inicializa o barramento com os pinos específicos
+  Wire.begin(I2C_SDA, I2C_SCL);
+}
+
+void loop() {
+  byte error, address;
+  int nDevices = 0;
+
+  Serial.println("Escaneando barramento I2C...");
+
+  for (address = 1; address < 127; address++) {
+    // Tenta iniciar a comunicação com o endereço atual
+    Wire.beginTransmission(address);
+    error = Wire.endTransmission();
+
+    if (error == 0) {
+      Serial.print("-> Dispositivo I2C encontrado no endereco 0x");
+      if (address < 16) {
+        Serial.print("0");
+      }
+      Serial.println(address, HEX);
+      nDevices++;
+    } else if (error == 4) {
+      Serial.print("-> Erro desconhecido no endereco 0x");
+      if (address < 16) {
+        Serial.print("0");
+      }
+      Serial.println(address, HEX);
+    }
+  }
+
+  if (nDevices == 0) {
+    Serial.println("Nenhum dispositivo I2C encontrado.\n");
+  } else {
+    Serial.println("Escaneamento concluido.\n");
+  }
+
+  // Aguarda 5 segundos antes de rodar o próximo scan
+  delay(5000); 
+}
